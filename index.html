@@ -52,6 +52,11 @@ h1{min-height:3.25em;max-width:9.2em;font-size:clamp(31px,9.6vw,40px);line-heigh
 #say .note{font-size:17px;color:#ffd08a}
 #say button{margin-top:6px;min-height:52px;padding:0 28px;border:0;border-radius:26px;background:#ffb04d;color:#3a1d00;font:500 19px Rubik,system-ui,sans-serif;cursor:pointer}
 #whole:focus-visible,#say button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+#mute{position:absolute;top:8px;right:8px;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:none;color:#ffd08a;cursor:pointer}
+#mute:focus-visible{outline:3px solid #fff}
+#mute svg{display:block;margin:auto}
+#mute .off,#mute[aria-pressed=false] .on{display:none}
+#mute[aria-pressed=false] .off{display:inline}
 @keyframes open{from{transform:scale(.45) rotate(-40deg)}}
 @keyframes win{from{transform:rotate(0)}to{transform:rotate(360deg)}}
 @keyframes say{from{opacity:0;transform:translateY(10px)}}
@@ -59,6 +64,7 @@ h1{min-height:3.25em;max-width:9.2em;font-size:clamp(31px,9.6vw,40px);line-heigh
 </style>
 </head>
 <body>
+<button id="mute" type="button" aria-label="Звук" aria-pressed="true"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.500V14.500H7.500L12 18.500V5.500L7.500 9.500Z" fill="currentColor"/><path class="on" d="M15.500 9q2 3 0 6M18.500 6.500q4 5.500 0 11"/><path class="off" d="M16 9.500l5 5M21 9.500l-5 5"/></svg></button>
 <h1 id="title"></h1>
 <div id="stage">
 <button id="whole" type="button">
@@ -78,6 +84,67 @@ h1{min-height:3.25em;max-width:9.2em;font-size:clamp(31px,9.6vw,40px);line-heigh
 </div>
 <div id="say" aria-live="polite"></div>
 <script>
+/* ====== ЗВУК: всё синтезируется здесь, файлов нет ====== */
+const Sound = (() => {
+  const VOLUME = 1.0, Q = 0.23;                  // громкость и длина четверти в секундах
+  const E = 76, F = 77, G = 79, C = 72, D = 74;  // ноты «Jingle Bells»: [нота, четвертей]
+  const PARTS = [                                // по кусочку мелодии на дольку
+    [[E, 1], [E, 1], [E, 2]], [[E, 1], [E, 1], [E, 2]], [[E, 1], [G, 1], [C, 1.5], [D, .5], [E, 3]],
+    [[F, 1], [F, 1], [F, 1.5], [F, .5]], [[F, 1], [E, 1], [E, 1], [E, .5], [E, .5]], [[E, 1], [D, 1], [D, 1], [E, 1], [D, 2], [G, 2]]
+  ];
+  const FINALE = [[E, 1], [E, 1], [E, 2], [E, 1], [E, 1], [E, 2], [E, 1], [G, 1], [C, 1.5], [D, .5], [E, 4], [F, 1], [F, 1], [F, 1.5], [F, .5], [F, 1], [E, 1], [E, 1], [E, .5], [E, .5], [G, 1], [G, 1], [F, 1], [D, 1], [C, 4]];
+  const BASS = [48, 48, 48, 48, 53, 48, 55, 48]; // по басу на такт
+  let ctx, master, noise, bus, on = true;
+  function ready() {
+    const A = window.AudioContext || window.webkitAudioContext; if (!A || !on) return false;
+    if (!ctx) setup(new A(), true);
+    ctx.resume(); return true;
+  }
+  function setup(c, live) {
+    ctx = c; master = c.createGain(); master.gain.value = VOLUME; master.connect(c.destination);
+    noise = c.createBuffer(1, c.sampleRate, c.sampleRate); const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    if (live) document.addEventListener("visibilitychange", () => document.hidden ? c.suspend() : on && c.resume());
+  }
+  function bell(t, midi, len, vol) {             // колокольчик
+    const f = 440 * 2 ** ((midi - 69) / 12);
+    [[1, 1, 1], [2, .35, .6], [3.01, .14, .35], [5.4, .06, .15]].forEach(([k, a, l]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain(), e = t + (.35 + len * Q) * l + .1; o.frequency.value = f * k;
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol * a, t + .005); g.gain.exponentialRampToValueAtTime(.0001, e);
+      o.connect(g).connect(bus); o.start(t); o.stop(e);
+    });
+  }
+  function hiss(t, len, f0, f1, vol, q = 1.2) {  // шорох: шум через полосовой фильтр
+    const b = ctx.createBufferSource(), p = ctx.createBiquadFilter(), g = ctx.createGain(); b.buffer = noise; p.type = "bandpass"; p.Q.value = q;
+    p.frequency.setValueAtTime(f0, t); p.frequency.exponentialRampToValueAtTime(f1, t + len);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + len * .2); g.gain.exponentialRampToValueAtTime(.0001, t + len);
+    b.connect(p).connect(g).connect(master); b.start(t, Math.random() * .5); b.stop(t + len);
+  }
+  function blip(t, f0, f1, len, vol) {           // «чпок»
+    const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + len);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + len); o.connect(g).connect(master); o.start(t); o.stop(t + len);
+  }
+  function newBus() {                            // новая фраза мягко глушит прежнюю
+    if (bus) bus.gain.setTargetAtTime(0, ctx.currentTime, .04);
+    bus = ctx.createGain(); bus.connect(master);
+  }
+  function tune(t, notes, vol) { notes.forEach(([n, len]) => { bell(t, n, len, vol); t += len * Q; }); }
+  const play = {
+    peel(t) { [0, .16, .3, .47].forEach((d, i) => hiss(t + d, .2, 900 + i * 250, 3200 + i * 400, .9)); blip(t + .62, 260, 620, .12, .5); },
+    bite(t, k) { newBus(); blip(t, 320, 900, .09, .55); hiss(t + .02, .13, 2600, 700, .8, .8); tune(t + .16, PARTS[k % PARTS.length], .34); },
+    star(t) {
+      newBus(); tune(t + .1, FINALE, .34);
+      BASS.forEach((n, i) => { bell(t + .1 + i * 4 * Q, n + 12, 2, .16); bell(t + .1 + (i * 4 + 2) * Q, n + 19, 1, .10); });
+      for (let i = 0; i < 32; i++) hiss(t + .1 + i * Q, .09, 7000, 8500, i % 2 ? .16 : .28, 2);  // бубенцы
+    }
+  };
+  return {
+    play, setup, get ctx() { return ctx; }, get master() { return master; },
+    fx(name, k) { if (ready()) play[name](ctx.currentTime + .03, k); },
+    toggle() { on = !on; if (ctx) { master.gain.setTargetAtTime(on ? VOLUME : 0, ctx.currentTime, .02); if (on) ctx.resume(); } return on; }
+  };
+})();
+</script>
+<script>
 {
 const $ = id => document.getElementById(id), stage = $("stage"), eaten = new Set();
 $("title").textContent = CARD.title;
@@ -93,6 +160,7 @@ function say(lines, label, act) {
 }
 
 function open() {
+  Sound.fx("peel");
   const petals = [0, 1, 2, 3, 4, 5].map(i => `<g transform="rotate(${i * 60 + 30} 170 170)"><path d="M170 170L112 82Q144 48 170 2Q196 48 228 82Z" fill="#f5871f"/><path d="M170 170L122 84Q149 54 170 18Q191 54 218 84Z" fill="#ffe3b8"/></g>`).join("");
   stage.innerHTML = `<svg class="star" viewBox="0 0 340 340" width="340" height="340" aria-hidden="true">${petals}<circle cx="170" cy="170" r="62" fill="#ffe3b8"/></svg>` +
     CARD.wishes.map((_, i) => `<button type="button" class="seg" style="--a:${i * 60}deg" aria-label="Долька ${i + 1}"><svg viewBox="0 0 150 150" width="122" height="122" aria-hidden="true"><path d="M75 144C66 120 18 62 14 40C12 16 44 4 75 4C106 4 138 16 136 40C132 62 84 120 75 144Z" fill="#f79a2b" stroke="#ffd9a0" stroke-width="3"/><path d="M75 124C68 104 32 60 29 42C28 26 52 17 75 17C98 17 122 26 121 42C118 60 82 104 75 124Z" fill="#ff7f11"/><path d="M75 116V72M66 98L50 62M84 98L100 62M75 58V34M58 50L52 34M92 50L98 34" fill="none" stroke="#ffb765" stroke-width="5" stroke-linecap="round"/></svg></button>`).join("");
@@ -102,18 +170,20 @@ function open() {
 
 function eat(s, i) {
   if (eaten.has(i)) return;
-  eaten.add(i); s.classList.add("gone"); s.disabled = true;
+  Sound.fx("bite", eaten.size); eaten.add(i); s.classList.add("gone"); s.disabled = true;
   const n = CARD.wishes.length - eaten.size;
   const left = !n ? "Долек больше нет" : n === 1 ? "Осталась 1 долька" : n < 5 ? `Остались ${n} дольки` : `Осталось ${n} долек`;
   say([[CARD.wishes[i], "wish"], [left, "note"]], n ? "" : CARD.last, finish);
 }
 
 function finish() {
+  Sound.fx("star");
   document.body.classList.add("done");
   $("title").textContent = CARD.finalTitle;
   say([[CARD.finalText], [CARD.sign, "note"]]);
 }
 
+$("mute").onclick = () => $("mute").setAttribute("aria-pressed", Sound.toggle());
 $("whole").onclick = open;
 say([[CARD.intro]], CARD.peel, open);
 }
